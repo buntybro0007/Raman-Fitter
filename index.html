@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Raman fitter</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;min-height:100vh;color:#e6eefc;font:15px/1.5 system-ui,sans-serif;background-color:#08111f;background-image:radial-gradient(ellipse at 50% 0,#17365f 0,transparent 65%),linear-gradient(#7dd3fc12 1px,transparent 1px),linear-gradient(90deg,#7dd3fc12 1px,transparent 1px);background-size:100% 100%,32px 32px,32px 32px}
+main{max-width:800px;margin:auto;padding:16px}
+h1{font:600 clamp(1.7rem,5vw,2.5rem)/1.2 Georgia,serif;border-bottom:2px solid #f87171;padding-bottom:10px}
+a{color:#f87171}
+section{background:#0e1b30e6;border:1px solid #2a436b;border-radius:10px;padding:14px;margin:14px 0}
+button,select,input{font:inherit;color:#e6eefc;background:#0e1b30;border:1px solid #f87171;border-radius:6px;padding:5px 10px}
+li{margin:8px 0}
+:root{--line:#2a436b;--mut:#a9bbd6;--acc:#f87171;--a:#5eead4}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid var(--line);padding:5px 8px;text-align:right;white-space:nowrap}
+canvas{width:100%;height:320px}input[type=number]{width:100px}
+</style>
+</head>
+<body>
+<main>
+<a href="./">← All tools</a>
+<h1>Raman peak fitter</h1>
+<p>Two columns: Raman shift (cm⁻¹) and intensity (.lvm uses columns 2 and 3). Files stay in your browser.</p>
+<section>
+ <p><label>Files: <input type="file" id="files" multiple accept=".txt,.xy,.csv,.dat,.asc,.lvm"></label></p>
+ <p><label>Peak shape: <select id="shape"><option value="L">Lorentzian</option><option value="G">Gaussian</option><option value="V">pseudo-Voigt</option></select></label>
+ <label>Baseline: <select id="order"><option value="0">constant</option><option value="1" selected>linear</option><option value="2">quadratic</option><option value="3">cubic</option></select></label></p>
+ <p><label>Peak positions in cm⁻¹, comma separated: <input id="pos" placeholder="e.g. 383, 408"></label></p>
+ <p><label>Or, if left empty, number of peaks to find: <input type="number" id="np" min="1" max="12" value="2"></label></p>
+ <p><label>Fit range from <input type="number" id="lo" step="any"></label> <label>to <input type="number" id="hi" step="any"></label></p>
+ <p><button id="fit">Fit</button> <span id="msg" role="status"></span></p>
+</section>
+<section id="res" hidden>
+ <div class="scroll"><table id="tab"></table></div>
+ <p><button id="csv">Download CSV</button></p>
+ <div id="plots"></div>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+let out=[];
+// Gaussian elimination with partial pivoting
+function solve(M,v){
+  const n=v.length,a=M.map((r,i)=>[...r,v[i]]);
+  for(let c=0;c<n;c++){
+    let p=c;for(let r=c+1;r<n;r++)if(Math.abs(a[r][c])>Math.abs(a[p][c]))p=r;
+    [a[c],a[p]]=[a[p],a[c]];
+    if(!a[c][c])return null;
+    for(let r=c+1;r<n;r++){const k=a[r][c]/a[c][c];for(let j=c;j<=n;j++)a[r][j]-=k*a[c][j];}
+  }
+  const s=Array(n).fill(0);
+  for(let r=n-1;r>=0;r--){let t=a[r][n];for(let j=r+1;j<n;j++)t-=a[r][j]*s[j];s[r]=t/a[r][r];}
+  return s;
+}
+const ss=r=>r.reduce((t,v)=>t+v*v,0);
+function normal(cols,r){
+  return [cols.map(a=>cols.map(b=>a.reduce((t,v,i)=>t+v*b[i],0))),
+          cols.map(a=>a.reduce((t,v,i)=>t+v*r[i],0))];
+}
+// Levenberg-Marquardt least squares; res(p) returns the residuals
+function lm(res,p){
+  let r=res(p),s=ss(r),lam=1e-3,J;
+  const jac=()=>p.map((v,j)=>{
+    const h=1e-6*Math.max(Math.abs(v),1e-3),q=[...p];q[j]+=h;
+    return res(q).map((w,i)=>(r[i]-w)/h);
+  });
+  for(let it=0;it<200&&lam<1e12;it++){
+    J=jac();
+    const [H,g]=normal(J,r);
+    H.forEach((row,i)=>row[i]*=1+lam);
+    const dp=solve(H,g);
+    if(!dp){lam*=10;continue;}
+    const q=p.map((v,i)=>v+dp[i]),rq=res(q),sq=ss(rq);
+    if(sq<s){const done=(s-sq)<1e-12*s;p=q;r=rq;s=sq;lam/=10;if(done)break;}
+    else lam*=10;
+  }
+  J=jac();
+  const H=normal(J,r)[0],dof=r.length-p.length;
+  const se=p.map((_,i)=>{
+    const c=solve(H,p.map((_,j)=>+(i===j)));
+    return c&&dof>0?Math.sqrt(Math.abs(c[i])*s/dof):NaN;
+  });
+  return {p,se,sse:s};
+}
+
+function plot(cv,series,xl,yl){
+  cv.hidden=false;
+  const w=cv.clientWidth,h=320,r=devicePixelRatio||1,css=getComputedStyle(document.body);
+  cv.width=w*r;cv.height=h*r;
+  const c=cv.getContext('2d');c.scale(r,r);c.font='12px system-ui';
+  const col=n=>css.getPropertyValue(n).trim();
+  const X=series.flatMap(s=>s.x),Y=series.flatMap(s=>s.y);
+  let x0=Math.min(...X),x1=Math.max(...X),y0=Math.min(...Y),y1=Math.max(...Y);
+  const px=(x1-x0)*.03||1,py=(y1-y0)*.12||1;x0-=px;x1+=px;y0-=py;y1+=py;
+  const sx=v=>70+(v-x0)/(x1-x0)*(w-82),sy=v=>h-40-(v-y0)/(y1-y0)*(h-66);
+  c.strokeStyle=col('--line');c.fillStyle=col('--mut');
+  c.strokeRect(70,26,w-82,h-66);
+  for(let i=0;i<=4;i++){
+    const a=x0+(x1-x0)*i/4,b=y0+(y1-y0)*i/4;
+    c.textAlign='center';c.fillText(+a.toPrecision(4),sx(a),h-24);
+    c.textAlign='right';c.fillText(b.toPrecision(3),66,sy(b)+4);
+  }
+  c.textAlign='center';c.fillText(xl,w/2,h-6);c.textAlign='left';c.fillText(yl,4,14);
+  let lx=w-12;
+  for(const s of series){
+    c.strokeStyle=c.fillStyle=col(s.color);c.lineWidth=1.5;c.beginPath();
+    s.x.forEach((v,i)=>{
+      if(s.dots){c.beginPath();c.arc(sx(v),sy(s.y[i]),2.5,0,7);c.fill();}
+      else c[i?'lineTo':'moveTo'](sx(v),sy(s.y[i]));
+    });
+    if(!s.dots)c.stroke();
+    c.textAlign='right';c.fillText(s.label,lx,14);lx-=c.measureText(s.label).width+14;
+  }
+}
+const fmt=(v,e)=>v.toPrecision(5)+(isFinite(e)?' ± '+e.toPrecision(2):'');
+function row(t,cells,tag='td'){const tr=t.insertRow();for(const v of cells){const c=document.createElement(tag);c.textContent=v;tr.append(c);}}
+
+const LN=4*Math.LN2;
+function shape(x,c,w,eta){const t=((x-c)/w)**2;return eta*(1/(1+4*t))+(1-eta)*Math.exp(-LN*t);}
+function fitSpectrum(x,y,order,type,centres,count){
+  const k=Math.max(...y.map(Math.abs))||1,yn=y.map(v=>v/k);
+  const a=x[0],b=x[x.length-1],u=v=>(2*v-a-b)/(b-a),nb=order+1;
+  const basis=Array.from({length:nb},(_,j)=>x.map(v=>u(v)**j));
+  // baseline start: repeated polynomial fit that ignores what lies above it
+  let clip=yn.slice(),base,bc;
+  for(let i=0;i<60;i++){
+    bc=solve(...normal(basis,clip));
+    base=x.map((_,n)=>bc.reduce((s,c,j)=>s+c*basis[j][n],0));
+    clip=clip.map((v,n)=>Math.min(v,base[n]));
+  }
+  const r=yn.map((v,n)=>v-base[n]);
+  const sm=r.map((_,n)=>{const s=r.slice(Math.max(0,n-2),n+3);return s.reduce((p,q)=>p+q,0)/s.length;});
+  const start=n=>{
+    let l=n,h=n;while(l>0&&sm[l]>sm[n]/2)l--;while(h<x.length-1&&sm[h]>sm[n]/2)h++;
+    return {n,l,h,c:x[n],height:Math.max(sm[n],0.02),w:Math.max(x[h]-x[l],(b-a)/200)};
+  };
+  let peaks=[];
+  if(centres.length)peaks=centres.map(c=>start(x.reduce((best,v,n)=>Math.abs(v-c)<Math.abs(x[best]-c)?n:best,0)));
+  else{
+    const used=x.map(()=>false);
+    while(peaks.length<count){
+      let n=-1;sm.forEach((v,i)=>{if(!used[i]&&(n<0||v>sm[n]))n=i;});
+      if(n<0)break;
+      const p=start(n);peaks.push(p);
+      for(let i=Math.max(0,2*p.l-n);i<=Math.min(x.length-1,2*p.h-n);i++)used[i]=true;
+    }
+  }
+  const mix=type==='V',per=mix?4:3,fixed=type==='L'?1:0;
+  const p0=[...bc];
+  for(const p of peaks){p0.push(p.height,p.c,p.w);if(mix)p0.push(Math.PI/4);}
+  const unpack=p=>peaks.map((_,i)=>{const o=nb+per*i;return [p[o],p[o+1],Math.abs(p[o+2]),mix?Math.sin(p[o+3])**2:fixed];});
+  const bg=(v,p)=>{let s=0;for(let j=0;j<nb;j++)s+=p[j]*u(v)**j;return s;};
+  const model=(v,p)=>unpack(p).reduce((s,[h,c,w,e])=>s+h*shape(v,c,w,e),bg(v,p));
+  const f=lm(p=>x.map((v,n)=>yn[n]-model(v,p)),p0);
+  const mean=yn.reduce((s,v)=>s+v,0)/yn.length;
+  const list=unpack(f.p).map(([h,c,w,e],i)=>{
+    const o=nb+per*i,area=h*w*(e*Math.PI/2+(1-e)*Math.sqrt(Math.PI/LN));
+    return {c,w,e,h:h*k,area:area*k,ce:f.se[o+1],we:f.se[o+2],he:f.se[o]*k};
+  }).sort((p,q)=>p.c-q.c);
+  return {list,r2:1-f.sse/ss(yn.map(v=>v-mean)),total:v=>model(v,f.p)*k,bg:v=>bg(v,f.p)*k};
+}
+for(const id of ['files','shape','order','pos','np','lo','hi'])$(id).addEventListener('input',()=>{$('res').hidden=true;$('msg').textContent='';});
+$('fit').onclick=async()=>{
+  const files=[...$('files').files],order=+$('order').value,type=$('shape').value;
+  const centres=$('pos').value.split(/[,;\s]+/).filter(Boolean).map(Number),count=+$('np').value;
+  const lo=$('lo').value===''?-Infinity:+$('lo').value,hi=$('hi').value===''?Infinity:+$('hi').value;
+  if(!files.length||centres.some(v=>!isFinite(v))||(!centres.length&&!(count>=1&&count<=12))){$('msg').textContent='Choose files and give peak positions or a number from 1 to 12.';return;}
+  $('msg').textContent='Fitting…';out=[];
+  const t=$('tab');t.textContent='';$('plots').textContent='';$('res').hidden=false;
+  row(t,['File','Peak','Position (cm⁻¹)','FWHM (cm⁻¹)','Height','Area','Lorentzian fraction','R²'],'th');
+  for(const file of files){
+    const i=/\.lvm$/i.test(file.name)?1:0;
+    const pts=(await file.text()).split(/\r?\n/).map(l=>l.trim().split(/[\s,;]+/))
+      .filter(p=>p.length>i+1&&p[i]!==''&&isFinite(p[i])&&isFinite(p[i+1]))
+      .map(p=>[+p[i],+p[i+1]]).filter(p=>p[0]>=lo&&p[0]<=hi).sort((p,q)=>p[0]-q[0]);
+    if(pts.length<20){row(t,[file.name,'fewer than 20 points','','','','','','']);continue;}
+    await new Promise(r=>setTimeout(r,20));
+    const x=pts.map(p=>p[0]),y=pts.map(p=>p[1]),f=fitSpectrum(x,y,order,type,centres,count);
+    f.list.forEach((p,n)=>{
+      row(t,[file.name,n+1,fmt(p.c,p.ce),fmt(p.w,p.we),fmt(p.h,p.he),p.area.toPrecision(5),p.e.toFixed(2),f.r2.toFixed(5)]);
+      out.push([file.name,n+1,p.c,p.ce,p.w,p.we,p.h,p.he,p.area,p.e,f.r2]);
+    });
+    const h=document.createElement('h3'),cv=document.createElement('canvas');
+    h.textContent=file.name;$('plots').append(h,cv);
+    const g=Array.from({length:1000},(_,n)=>x[0]+(x[x.length-1]-x[0])*n/999);
+    plot(cv,[{x,y,color:'--mut',dots:true,label:'data'},
+      ...f.list.map((p,n)=>({x:g,y:g.map(v=>p.h*shape(v,p.c,p.w,p.e)+f.bg(v)),color:'--a',label:n?'':'peaks'})),
+      {x:g,y:g.map(f.bg),color:'--line',label:'baseline'},
+      {x:g,y:g.map(f.total),color:'--acc',label:'total fit'}],'Raman shift (cm⁻¹)','Intensity');
+  }
+  $('msg').textContent='Done.';
+};
+$('csv').onclick=()=>{
+  const head=['file','peak','position','position_err','fwhm','fwhm_err','height','height_err','area','lorentz_fraction','R2'];
+  const text=[head,...out.map(r=>['"'+r[0].replace(/"/g,'""')+'"',...r.slice(1)])].join('\n');
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([text],{type:'text/csv'}));a.download='raman_fits.csv';a.click();
+};
+</script>
+</body>
+</html>
